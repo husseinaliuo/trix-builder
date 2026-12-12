@@ -1,0 +1,119 @@
+name: Build TRIX APK
+
+# Builds the TRIX Android app from the PRIVATE source repo and keeps the APK as a short-lived
+# workflow artifact. This repo is public: it holds only this workflow. Nothing secret is printed.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or commit of the source repo"
+        default: "claude/security-jarvis-apk"
+        required: true
+  repository_dispatch:
+    types: [build-apk]
+  push:
+    branches: [main]
+    paths: [".github/workflows/build-apk.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: true
+
+env:
+  SOURCE_REPO: husseinaliuo/trix
+  SOURCE_REF: ${{ github.event.inputs.ref || github.event.client_payload.ref || 'claude/security-jarvis-apk' }}
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - name: Check out the private source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_REF }}
+          token: ${{ secrets.COUCOU_TOKEN }}
+          path: src
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: src/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: src/pnpm-lock.yaml
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Install
+        working-directory: src
+        run: pnpm install --frozen-lockfile --reporter=append-only
+      - name: Typecheck
+        working-directory: src
+        run: pnpm --filter @trix/mobile typecheck
+
+      - name: Signing key
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set +x
+          mkdir -p "$RUNNER_TEMP/keys"
+          KS="$RUNNER_TEMP/keys/release.keystore"
+          if [ -n "$KS_B64" ] && [ -n "$KS_PASS" ]; then
+            printf '%s' "$KS_B64" | base64 -d > "$KS"
+            {
+              echo "TRIX_KEYSTORE_PASSWORD=$KS_PASS"
+              echo "TRIX_KEY_ALIAS=${KS_ALIAS:-trix}"
+              echo "TRIX_KEY_PASSWORD=${KEY_PASS:-$KS_PASS}"
+            } >> "$GITHUB_ENV"
+            echo "SIGNING=fixed key" >> "$GITHUB_ENV"
+          else
+            echo "::warning::KEYSTORE_BASE64 / KEYSTORE_PASSWORD not set: using a throwaway key (updates will need an uninstall)."
+            echo "TRIX_KEYSTORE_PASSWORD=$(openssl rand -hex 16)" >> "$GITHUB_ENV"
+            echo "SIGNING=throwaway key" >> "$GITHUB_ENV"
+          fi
+          echo "TRIX_KEYSTORE=$KS" >> "$GITHUB_ENV"
+
+      - name: Build APK
+        working-directory: src/apps/mobile
+        env:
+          OUT_DIR: ${{ github.workspace }}/out
+          TRIX_ABIS: armeabi-v7a,arm64-v8a
+          CI: "1"
+        run: bash scripts/build-apk.sh
+
+      - name: Name and summary
+        id: meta
+        run: |
+          V=$(node -p "require('./src/apps/mobile/app.json').expo.version")
+          mv out/*.apk "out/TRIX-$V.apk"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          {
+            echo "### TRIX $V"
+            echo "- Source ref: \`$SOURCE_REF\`"
+            echo "- Signed with: $SIGNING"
+            echo "- SHA-256: \`$(sha256sum "out/TRIX-$V.apk" | cut -d' ' -f1)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove keystore
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/keys"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TRIX-${{ steps.meta.outputs.version }}.apk
+          path: out/TRIX-${{ steps.meta.outputs.version }}.apk
+          retention-days: 7
+          if-no-files-found: error
