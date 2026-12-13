@@ -7,7 +7,7 @@ on:
     inputs:
       ref:
         description: "Branch, tag or commit of the source repo"
-        default: "claude/security-jarvis-apk"
+        default: "v2"
         required: true
   repository_dispatch:
     types: [build-apk]
@@ -24,7 +24,7 @@ concurrency:
 
 env:
   SOURCE_REPO: husseinaliuo/trix
-  SOURCE_REF: ${{ github.event.inputs.ref || github.event.client_payload.ref || 'claude/security-jarvis-apk' }}
+  SOURCE_REF: ${{ github.event.inputs.ref || github.event.client_payload.ref || 'v2' }}
 
 jobs:
   apk:
@@ -105,6 +105,9 @@ jobs:
             echo "- Source ref: \`$SOURCE_REF\`"
             echo "- Signed with: $SIGNING"
             echo "- SHA-256: \`$(sha256sum "out/TRIX-$V.apk" | cut -d' ' -f1)\`"
+            # the signing certificate is public: shown so each build can be checked against the registered key
+            AS=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1)/apksigner
+            [ -x "$AS" ] && echo "- Signing cert: \`$("$AS" verify --print-certs "out/TRIX-$V.apk" 2>/dev/null | grep -m1 'SHA-256 digest' | sed 's/.*: //')\`" || true
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Remove keystore
